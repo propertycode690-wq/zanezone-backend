@@ -222,16 +222,25 @@ export const findAllOrders = async (tenantId, query) => {
 
   const isCustomerFilter = !!(user_id || customer_email || customer_name);
   const where = {
-    ...(tenantId !== null && tenantId !== undefined && { tenantId }),
+    ...(tenantId !== null && tenantId !== undefined && {
+      ...(tenantId === 1
+        ? {
+            tenantId: 1,
+            client: { tenantId: 1 }
+          }
+        : {
+            OR: [
+              { tenantId },
+              { client: { tenantId } }
+            ]
+          }
+      )
+    }),
     ...(search && { orderNumber: { contains: search } }),
     ...(status && { status }),
     ...(!isCustomerFilter && clientId && { clientId: Number(clientId) }),
     ...(orderType && {
-      OR: [
-        { orderType: orderType },
-        { orderType: String(orderType).toLowerCase() },
-        { orderType: String(orderType).toUpperCase() }
-      ]
+      orderType: { in: [orderType, String(orderType).toLowerCase(), String(orderType).toUpperCase()] }
     })
   };
 
@@ -247,7 +256,7 @@ export const findAllOrders = async (tenantId, query) => {
     orderBy: { createdAt: 'desc' },
     include: {
       items: { include: { item: true } },
-      client: { select: { id: true, companyName: true, clientCode: true, contactPerson: true, email: true, plan: true, clientType: true, status: true } },
+      client: { select: { id: true, tenantId: true, companyName: true, clientCode: true, contactPerson: true, email: true, plan: true, clientType: true, status: true } },
       deliveries: {
         include: {
           assignee: { select: { firstName: true, lastName: true, userId: true } }

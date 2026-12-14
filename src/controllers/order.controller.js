@@ -17,13 +17,23 @@ export const createOrder = async (req, res, next) => {
     const userTenant = req.user?.tenantId ? Number(req.user.tenantId) : 1;
     const isCustomerRole = ['INDIVIDUAL_CLIENT', 'CUSTOMER'].includes(roleName);
     const isBusinessClient = req.user.role?.name === 'BUSINESS_CLIENT' || req.user.role?.name === 'CLIENT';
-    const tenantIdToUse = (userTenant !== 1)
+    let tenantIdToUse = (userTenant !== 1)
       ? userTenant
       : (req.body.tenantId
           ? Number(req.body.tenantId)
           : (incomingCompanyId && !isNaN(Number(incomingCompanyId)) && Number(incomingCompanyId) > 0
               ? Number(incomingCompanyId)
               : resolveTenantId(req)));
+
+    // Fallback: If tenantIdToUse resolved to 1 but customer's client record belongs to a SaaS tenant
+    if (tenantIdToUse === 1 && req.user.email) {
+      const saasClientRec = await prisma.client.findFirst({
+        where: { email: req.user.email, tenantId: { not: 1 } }
+      });
+      if (saasClientRec?.tenantId) {
+        tenantIdToUse = saasClientRec.tenantId;
+      }
+    }
     req.body.tenantId = tenantIdToUse;
 
     // Try to parse clientId from payload
@@ -129,26 +139,29 @@ export const getOrders = async (req, res, next) => {
     const rawRole = typeof req.user?.role === 'string' ? req.user.role : (req.user?.role?.name || req.user?.roleName || '');
     const roleName = String(rawRole).toUpperCase();
     const userTenant = req.user?.tenantId ? Number(req.user.tenantId) : 1;
+    const isSuperAdmin = ['SUPER_ADMIN', 'SUPERADMIN'].includes(roleName);
     const isHQStaff = ['SUPER_ADMIN', 'SUPERADMIN', 'ADMIN', 'OPERATIONS', 'LOGISTICS', 'CONCIERGE', 'STAFF', 'PROCUREMENT', 'INVENTORY'].includes(roleName) && userTenant === 1;
     const isCustomerRole = ['INDIVIDUAL_CLIENT', 'CUSTOMER'].includes(roleName);
     const isClientRole = ['BUSINESS_CLIENT', 'CLIENT'].includes(roleName);
     const isChauffeurQuery = String(req.query.orderType || '').toUpperCase() === 'CHAUFFEUR';
 
-    // For Chauffeur orders:
-    // - HQ Staff (tenant 1): only see Tenant 1 Chauffeur orders by default (unless explicitly drilling down with ?tenantId=)
-    // - SaaS Admin / SaaS users (tenant > 1): only see their own tenant's Chauffeur orders
-    // For general orders: HQ Staff has central visibility unless ?tenantId= is specified
-    const tenantIdToFilter = isHQStaff
-      ? (req.query.tenantId ? Number(req.query.tenantId) : (isChauffeurQuery ? 1 : null))
-      : resolveTenantId(req);
+    // Multi-tenant isolation:
+    // - Only Super Admin can query cross-tenant with ?allTenants=true
+    // - HQ Staff (tenant 1): strictly see Tenant 1 HQ orders by default, UNLESS explicitly drilling down with ?tenantId=X
+    // - SaaS Admin / SaaS users (tenant > 1): strictly see their own tenant's orders
+    const tenantIdToFilter = (isSuperAdmin && req.query.allTenants === 'true')
+      ? null
+      : (isHQStaff
+          ? (req.query.tenantId ? Number(req.query.tenantId) : 1)
+          : resolveTenantId(req));
 
     if (isCustomerRole) {
       let resolvedClientId = req.user.clientId;
       if (!resolvedClientId) {
         const clientRec = (req.user.email && req.user.tenantId && req.user.tenantId !== 1
-          ? await prisma.client.findFirst({ where: { email: req.user.email, tenantId: req.user.tenantId } })
-          : null) || (req.user.email ? await prisma.client.findFirst({ where: { email: req.user.email } }) : null)
-          || (req.user.name ? await prisma.client.findFirst({ where: { companyName: req.user.name } }) : null);
+          ? await prisma.client.findFirst({ where: { email: req.user.email, tenantId: req.user.tenantId }, select: { id: true } })
+          : null) || (req.user.email ? await prisma.client.findFirst({ where: { email: req.user.email }, select: { id: true } }) : null)
+          || (req.user.name ? await prisma.client.findFirst({ where: { companyName: req.user.name }, select: { id: true } }) : null);
         if (clientRec) resolvedClientId = clientRec.id;
       }
       // Always enforce user-scoped filtering for customer accounts
@@ -163,15 +176,14 @@ export const getOrders = async (req, res, next) => {
     } else if (isClientRole) {
       let resolvedClientId = req.user.clientId;
       if (!resolvedClientId) {
-        const clientRec = (req.user.email ? await prisma.client.findFirst({ where: { email: req.user.email } }) : null)
-          || (req.user.name ? await prisma.client.findFirst({ where: { companyName: req.user.name } }) : null);
+        const clientRec = (req.user.email ? await prisma.client.findFirst({ where: { email: req.user.email }, select: { id: true } }) : null)
+          || (req.user.name ? await prisma.client.findFirst({ where: { companyName: req.user.name }, select: { id: true } }) : null);
         if (clientRec) resolvedClientId = clientRec.id;
-      }
-      if (req.user.name || req.user.companyName) {
-        req.query.customer_name = req.user.name || req.user.companyName;
       }
       if (resolvedClientId) {
         req.query.clientId = resolvedClientId;
+      } else {
+        req.query.clientId = -1;
       }
     }
 
@@ -236,9 +248,19 @@ export const getOrderTimeline = async (req, res, next) => {
       try {
         const user = await prisma.user.findUnique({
           where: { id: Number(entry.movedBy) },
-          select: { firstName: true, lastName: true, email: true }
+          select: { name: true, email: true }
         });
-        if (user) moverName = `${user.firstName || ''} ${user.lastName || ''}`.trim() || user.email;
+        if (user && (user.name || user.email)) {
+          moverName = user.name || user.email;
+        } else {
+          const emp = await prisma.employee.findUnique({
+            where: { id: Number(entry.movedBy) },
+            select: { firstName: true, lastName: true }
+          });
+          if (emp) {
+            moverName = `${emp.firstName || ''} ${emp.lastName || ''}`.trim() || moverName;
+          }
+        }
       } catch (_) { }
       return { ...entry, moverName };
     }));
@@ -400,12 +422,27 @@ export const getProjects = async (req, res, next) => {
       where,
       orderBy: { createdAt: 'desc' },
       include: {
-        client: { select: { companyName: true, clientCode: true } }
+        client: { select: { companyName: true, clientCode: true } },
+        items: {
+          include: {
+            item: { select: { id: true, name: true, sku: true } }
+          }
+        }
       }
     });
 
     const formattedProjects = projects.map(project => {
       const metadataObj = typeof project.metadata === 'string' ? JSON.parse(project.metadata) : (project.metadata || {});
+      const mappedItems = (project.items && project.items.length > 0)
+        ? project.items.map(oi => ({
+            id: oi.id,
+            itemId: oi.itemId,
+            name: oi.item?.name || oi.customName || 'Item',
+            qty: Number(oi.quantity || 1),
+            price: Number(oi.unitPrice || 0)
+          }))
+        : (metadataObj.items || []);
+
       return {
         id: project.id,
         name: metadataObj.name || project.orderNumber,
@@ -414,10 +451,12 @@ export const getProjects = async (req, res, next) => {
         start: metadataObj.startDate || metadataObj.start || '',
         location: metadataObj.location || '',
         status: project.status,
+        fulfilled: ['completed', 'fulfilled'].includes(String(project.status).toLowerCase()),
         deliveryType: metadataObj.delivery_type || metadataObj.deliveryType || 'Road',
         companyId: metadataObj.companyId || null,
         customerId: metadataObj.customerId || null,
-        clientUserId: metadataObj.clientUserId || null
+        clientUserId: metadataObj.clientUserId || null,
+        items: mappedItems
       };
     });
 

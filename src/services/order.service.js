@@ -1,6 +1,7 @@
 import * as orderRepo from '../repositories/order.repository.js';
 import * as clientRepo from '../repositories/client.repository.js';
 import * as employeeRepo from '../repositories/employee.repository.js';
+import { ensureDeliveryForOrder } from './delivery.service.js';
 import prisma from '../config/db.js';
 import AppError from '../utils/AppError.js';
 import { logAudit } from '../utils/audit.js';
@@ -10,23 +11,42 @@ import { logAudit } from '../utils/audit.js';
 const validateAndReserveStock = async (tx, items) => {
   const itemsArray = items || [];
   for (const item of itemsArray) {
-    const stock = await tx.inventoryStock.findUnique({
-      where: { warehouseId_itemId: { warehouseId: item.warehouseId, itemId: item.itemId } }
-    });
+    if (!item.itemId || !item.quantity) continue;
+    const reqQty = Number(item.quantity);
 
-    if (!stock) {
-      throw new AppError(`Stock record not found for Item ${item.itemId} in Warehouse ${item.warehouseId}`, 400);
+    let stock = null;
+    if (item.warehouseId) {
+      stock = await tx.inventoryStock.findUnique({
+        where: { warehouseId_itemId: { warehouseId: item.warehouseId, itemId: item.itemId } }
+      });
     }
 
-    const availableQuantity = stock.quantity - stock.reservedQuantity;
-    if (availableQuantity < item.quantity) {
-      throw new AppError(`Insufficient stock for Item ${item.itemId}. Available: ${availableQuantity}, Requested: ${item.quantity}`, 400);
+    if (!stock) {
+      stock = await tx.inventoryStock.findFirst({
+        where: { itemId: item.itemId, quantity: { gt: 0 } },
+        orderBy: { quantity: 'desc' }
+      });
+    }
+
+    if (!stock) {
+      stock = await tx.inventoryStock.findFirst({
+        where: { itemId: item.itemId }
+      });
+    }
+
+    if (!stock) {
+      throw new AppError(`Stock record not found for Item ${item.itemId}`, 400);
+    }
+
+    const availableQuantity = (stock.quantity || 0) - (stock.reservedQuantity || 0);
+    if (availableQuantity < reqQty) {
+      throw new AppError(`Insufficient stock for Item ${item.itemId}. Available: ${Math.max(0, availableQuantity)}, Requested: ${reqQty}`, 400);
     }
 
     // Reserve stock
     await tx.inventoryStock.update({
       where: { id: stock.id },
-      data: { reservedQuantity: { increment: item.quantity } }
+      data: { reservedQuantity: { increment: reqQty } }
     });
   }
 };
@@ -34,16 +54,106 @@ const validateAndReserveStock = async (tx, items) => {
 const releaseReservedStock = async (tx, items) => {
   const itemsArray = items || [];
   for (const item of itemsArray) {
-    const stock = await tx.inventoryStock.findUnique({
-      where: { warehouseId_itemId: { warehouseId: item.warehouseId, itemId: item.itemId } }
-    });
+    if (!item.itemId || !item.quantity) continue;
+    let stock = null;
+    if (item.warehouseId) {
+      stock = await tx.inventoryStock.findUnique({
+        where: { warehouseId_itemId: { warehouseId: item.warehouseId, itemId: item.itemId } }
+      });
+    }
+
+    if (!stock) {
+      stock = await tx.inventoryStock.findFirst({
+        where: { itemId: item.itemId }
+      });
+    }
 
     if (stock) {
-      // Ensure we don't drop below 0 by releasing too much (sanity check)
-      const decrementVal = Math.min(stock.reservedQuantity, item.quantity);
+      const decrementVal = Math.min(stock.reservedQuantity || 0, Number(item.quantity));
+      if (decrementVal > 0) {
+        await tx.inventoryStock.update({
+          where: { id: stock.id },
+          data: { reservedQuantity: { decrement: decrementVal } }
+        });
+      }
+    }
+  }
+};
+
+export const deductStockForOrderDelivery = async (tx, order) => {
+  let itemsToDeduct = [];
+  if (Array.isArray(order.items) && order.items.length > 0) {
+    itemsToDeduct = order.items.map(it => ({
+      itemId: it.itemId,
+      warehouseId: it.warehouseId,
+      quantity: Number(it.quantity || 1)
+    }));
+  } else {
+    let meta = order.metadata || {};
+    if (typeof meta === 'string') {
+      try { meta = JSON.parse(meta); } catch (_) { meta = {}; }
+    }
+    const metaList = Array.isArray(meta.manifestItems) && meta.manifestItems.length > 0
+      ? meta.manifestItems
+      : (Array.isArray(meta.items) && meta.items.length > 0 ? meta.items : (Array.isArray(meta.customItems) ? meta.customItems : []));
+    for (const mItem of metaList) {
+      const rawId = mItem.itemId || mItem.id;
+      if (rawId && !isNaN(Number(rawId))) {
+        itemsToDeduct.push({
+          itemId: Number(rawId),
+          warehouseId: mItem.warehouseId ? Number(mItem.warehouseId) : null,
+          quantity: Number(mItem.quantity || mItem.qty || 1)
+        });
+      }
+    }
+  }
+
+  for (const item of itemsToDeduct) {
+    if (!item.itemId || !item.quantity || item.quantity <= 0) continue;
+    const reqQty = Number(item.quantity);
+
+    let stock = null;
+    if (item.warehouseId) {
+      stock = await tx.inventoryStock.findUnique({
+        where: { warehouseId_itemId: { warehouseId: item.warehouseId, itemId: item.itemId } }
+      });
+    }
+
+    if (!stock) {
+      stock = await tx.inventoryStock.findFirst({
+        where: { itemId: item.itemId, quantity: { gt: 0 } },
+        orderBy: { quantity: 'desc' }
+      });
+    }
+
+    if (!stock) {
+      stock = await tx.inventoryStock.findFirst({
+        where: { itemId: item.itemId }
+      });
+    }
+
+    if (stock) {
+      const newQty = Math.max(0, stock.quantity - reqQty);
+      const newReserved = Math.max(0, (stock.reservedQuantity || 0) - reqQty);
+
       await tx.inventoryStock.update({
         where: { id: stock.id },
-        data: { reservedQuantity: { decrement: decrementVal } }
+        data: {
+          quantity: newQty,
+          reservedQuantity: newReserved
+        }
+      });
+
+      await tx.stockMovement.create({
+        data: {
+          tenantId: stock.tenantId || order.tenantId || 1,
+          warehouseId: stock.warehouseId,
+          itemId: stock.itemId,
+          movementType: 'OUT',
+          quantity: reqQty,
+          referenceType: 'DELIVERY',
+          remarks: `Order #${order.orderNumber || order.id} delivered and stock deducted`
+        }
       });
     }
   }
@@ -362,6 +472,15 @@ export const createOrder = async (data, performerId, tenantId) => {
     orderData.orderType = 'Delivery';
   }
 
+  // Instant Stock Reservation on Order Placement
+  if (validOrderItems.length > 0) {
+    await validateAndReserveStock(prisma, validOrderItems);
+    orderData.metadata = {
+      ...(orderData.metadata || {}),
+      stockReserved: true
+    };
+  }
+
   const newOrder = await orderRepo.createOrder(orderData, validOrderItems, orderTenantId);
 
   await logAudit({
@@ -505,14 +624,25 @@ export const updateOrderStatus = async (id, status, tenantId, performerId, remar
   let updatedOrder;
 
   await prisma.$transaction(async (tx) => {
-    // If transitioning TO approved, Reserve Stock
-    if (normStatus === 'approved') {
+    // If order was not yet reserved and transitioning to approved, reserve stock
+    if (normStatus === 'approved' && !currentMeta.stockReserved) {
       await validateAndReserveStock(tx, order.items);
+      newMetadata.stockReserved = true;
     }
 
-    // If transitioning FROM approved TO cancelled, Release Stock
-    if (order.status === 'approved' && normStatus === 'cancelled') {
+    // If order had reserved stock and is cancelled or rejected, release reserved stock
+    if (['cancelled', 'rejected'].includes(normStatus) && !currentMeta.stockDeducted) {
       await releaseReservedStock(tx, order.items);
+      newMetadata.stockReserved = false;
+    }
+
+    // If order is completed/delivered, deduct stock
+    if (['completed', 'delivered'].includes(normStatus)) {
+      if (!currentMeta.stockDeducted) {
+        await deductStockForOrderDelivery(tx, order);
+        newMetadata.stockDeducted = true;
+        newMetadata.stockDeductedAt = new Date().toISOString();
+      }
     }
 
     // Update order status + persist new metadata with workflow history
@@ -563,7 +693,7 @@ export const updateOrderStatus = async (id, status, tenantId, performerId, remar
     } else if (['assigned', 'accepted'].includes(normStatus)) {
       await tx.delivery.updateMany({
         where: { orderId: realOrderId },
-        data: { status: 'assigned' }
+        data: { status: normStatus === 'accepted' ? 'accepted' : 'assigned' }
       }).catch(() => null);
       await tx.mission.updateMany({
         where: {
@@ -575,6 +705,8 @@ export const updateOrderStatus = async (id, status, tenantId, performerId, remar
         },
         data: { status: 'assigned' }
       }).catch(() => null);
+    } else if (['logistics', 'operation', 'ready_for_delivery'].includes(normStatus)) {
+      await ensureDeliveryForOrder(order, tx).catch((err) => console.error("Auto-create delivery error on logistics routing:", err));
     } else if (['cancelled', 'rejected', 'canceled'].includes(normStatus)) {
       await tx.delivery.updateMany({
         where: { orderId: realOrderId },
@@ -1043,6 +1175,12 @@ export const updateOrder = async (id, data, tenantId, performerId) => {
   };
   delete finalMetadata.metadata;
 
+  if (['completed', 'delivered'].includes(newStatus) && !finalMetadata.stockDeducted) {
+    await deductStockForOrderDelivery(prisma, order);
+    finalMetadata.stockDeducted = true;
+    finalMetadata.stockDeductedAt = new Date().toISOString();
+  }
+
   const updatedOrder = await prisma.order.update({
     where: { id: order.id },
     data: {
@@ -1080,7 +1218,7 @@ export const updateOrder = async (id, data, tenantId, performerId) => {
           if (data.status) {
             targetDelStatus = ['completed', 'delivered'].includes(newStatus)
               ? 'delivered'
-              : (newStatus === 'en_route' ? 'en_route' : (['in_transit', 'en_route'].includes(newStatus) ? 'in_transit' : 'assigned'));
+              : (newStatus === 'en_route' ? 'en_route' : (['in_transit', 'en_route'].includes(newStatus) ? 'in_transit' : (newStatus === 'accepted' ? 'accepted' : 'assigned')));
           } else if (hasDriverOrVehicle && ['pending', 'pending_review', 'created', 'draft'].includes(String(existingDelivery.status || '').toLowerCase())) {
             targetDelStatus = 'assigned';
           }

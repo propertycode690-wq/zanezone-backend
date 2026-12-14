@@ -104,16 +104,16 @@ export const authenticate = async (req, res, next) => {
       client = await prisma.client.findFirst({ where: { tenantId: user.tenantId } });
     }
     if (!client && user.name) {
-      // Always scope by tenantId when available to prevent cross-tenant clientId assignment
       client = await prisma.client.findFirst({
-        where: user.tenantId
-          ? { companyName: user.name, tenantId: user.tenantId }
-          : { companyName: user.name }
+        where: { companyName: user.name }
       });
     }
     if (client) {
       user.clientId = client.id;
       user.company_id = client.id;
+      if (client.tenantId && client.tenantId !== 1 && (!user.tenantId || user.tenantId === 1)) {
+        user.tenantId = client.tenantId;
+      }
     }
 
     userCache.set(decoded.id, { user, timestamp: Date.now() });

@@ -3,7 +3,7 @@ import { sendResponse } from '../utils/response.js';
 import prisma from '../config/db.js';
 import cloudinary from '../config/cloudinary.js';
 
-import { resolveTenantId } from '../utils/tenantResolver.js';
+import { resolveTenantId, getHqTenantId } from '../utils/tenantResolver.js';
 
 export const uploadItemImage = async (req, res, next) => {
   try {
@@ -74,39 +74,77 @@ export const getItems = async (req, res, next) => {
   try {
     const rawRole = typeof req.user?.role === 'string' ? req.user.role : (req.user?.role?.name || req.user?.roleName || '');
     const roleName = String(rawRole).toUpperCase();
-    const userTenant = req.user?.tenantId ? Number(req.user.tenantId) : 1;
+    const userTenant = req.user?.tenantId ? Number(req.user.tenantId) : null;
+    const isSuperAdmin = ['SUPER_ADMIN', 'SUPERADMIN'].includes(roleName) || req.user?.roleId === 1;
+
+    let tenantIdToFilter = userTenant;
+    if (req.query.tenantId) {
+      if (req.query.tenantId === 'all' && isSuperAdmin) {
+        tenantIdToFilter = null;
+      } else {
+        tenantIdToFilter = Number(req.query.tenantId);
+      }
+    } else if (isSuperAdmin && req.query.allTenants === 'true') {
+      tenantIdToFilter = null;
+    }
+
     const isHQStaff = [
       'SUPER_ADMIN', 'SUPERADMIN', 'ADMIN', 'INVENTORY', 'INVENTORY_MANAGER', 'OPERATIONS', 'LOGISTICS', 'PROCUREMENT', 'CONCIERGE', 'STAFF', 'SECURITY'
-    ].includes(roleName) || req.user?.roleId === 1 || req.user?.roleId === 2 || (userTenant === 1 && !['BUSINESS_CLIENT', 'CUSTOMER', 'SAAS_CLIENT', 'INDIVIDUAL_CLIENT'].includes(roleName));
+    ].includes(roleName) || req.user?.roleId === 1 || req.user?.roleId === 2 || (!['BUSINESS_CLIENT', 'CUSTOMER', 'SAAS_CLIENT', 'INDIVIDUAL_CLIENT'].includes(roleName));
 
     if (isHQStaff) {
-      const tenantIdToFilter = req.query.tenantId ? Number(req.query.tenantId) : null;
-      const result = await itemService.getItems(tenantIdToFilter, req.query);
+      const hqTenantId = await getHqTenantId();
+      const result = await itemService.getItems(tenantIdToFilter || hqTenantId, req.query);
       return sendResponse(res, 200, 'Items fetched successfully', result);
     }
 
+    const hqTenantId = await getHqTenantId();
+    const isZaneZionClient = ['BUSINESS_CLIENT', 'CUSTOMER', 'INDIVIDUAL_CLIENT'].includes(roleName);
+
     // For Business Clients, Customers, SaaS Tenants:
+    let effectiveTenantId = userTenant;
     let resolvedClientId = req.user.clientId;
-    if (!resolvedClientId) {
-      const clientRec = await prisma.client.findFirst({
-        where: {
-          OR: [
-            { email: req.user.email },
-            ...(req.user.tenantId ? [{ tenantId: req.user.tenantId }] : []),
-            { companyName: req.user.name || '' }
-          ]
-        }
+
+    if (req.user?.email) {
+      const saasClientRec = await prisma.client.findFirst({
+        where: { email: req.user.email, tenantId: { not: hqTenantId } }
       });
-      if (clientRec) resolvedClientId = clientRec.id;
+      if (saasClientRec?.tenantId) {
+        effectiveTenantId = saasClientRec.tenantId;
+        resolvedClientId = saasClientRec.id;
+      } else if (!resolvedClientId) {
+        const clientRec = await prisma.client.findFirst({
+          where: {
+            OR: [
+              { email: req.user.email },
+              { companyName: req.user.name || '' }
+            ]
+          }
+        });
+        if (clientRec) {
+          resolvedClientId = clientRec.id;
+          if (clientRec.tenantId && clientRec.tenantId !== hqTenantId) {
+            effectiveTenantId = clientRec.tenantId;
+          }
+        }
+      }
     }
 
     const clientQuery = {
       ...req.query,
       resolvedClientId: resolvedClientId ? Number(resolvedClientId) : undefined,
-      userTenantId: req.user.tenantId ? Number(req.user.tenantId) : undefined
+      userTenantId: effectiveTenantId
     };
 
-    const result = await itemService.getItems(null, clientQuery);
+    // Personal & Business clients of ZaneZion browse the global HQ catalog (+ any client-specific items)
+    let tenantFilter = effectiveTenantId;
+    if (isZaneZionClient) {
+      tenantFilter = (effectiveTenantId && effectiveTenantId !== hqTenantId)
+        ? [hqTenantId, effectiveTenantId]
+        : hqTenantId;
+    }
+
+    const result = await itemService.getItems(tenantFilter, clientQuery);
     return sendResponse(res, 200, 'Items fetched successfully', result);
   } catch (error) {
     next(error);

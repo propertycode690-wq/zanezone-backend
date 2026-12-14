@@ -171,9 +171,34 @@ export const getDashboardStats = async (req, res, next) => {
       return sum + ((la.quantity || 0) * (la.item?.price || 0));
     }, 0);
 
-    // Aggregate invoices
+    // Aggregate invoices and calculate net revenue after approved dispute refunds
     const unpaidInvoices = invoices.filter(inv => inv.status !== 'Paid' && inv.status !== 'paid').length;
-    const totalRevenue = invoices.reduce((sum, inv) => sum + (inv.totalAmount || 0), 0);
+    const grossRevenue = invoices.reduce((sum, inv) => sum + (inv.totalAmount || 0), 0);
+
+    let totalDisputeRefunds = 0;
+    try {
+      const resolvedTickets = await prisma.supportTicket.findMany({
+        where: {
+          ...filter,
+          status: { in: ['Resolved', 'resolved'] }
+        },
+        select: { messages: true }
+      });
+      for (const t of resolvedTickets) {
+        let msgs = t.messages;
+        if (typeof msgs === 'string') {
+          try { msgs = JSON.parse(msgs); } catch (_) { msgs = []; }
+        }
+        if (Array.isArray(msgs)) {
+          const disputeMeta = msgs.find(m => m && m.type === 'dispute_meta' && m.dispute_status === 'accepted');
+          if (disputeMeta && disputeMeta.refund_amount) {
+            totalDisputeRefunds += Number(disputeMeta.refund_amount) || 0;
+          }
+        }
+      }
+    } catch (_) {}
+
+    const totalRevenue = Math.max(0, grossRevenue - totalDisputeRefunds);
     
     // Revenue Trends
     const relevantRevenue = invoices
@@ -189,6 +214,21 @@ export const getDashboardStats = async (req, res, next) => {
 
     const revenueTrendValue = prevRevenue > 0 ? ((relevantRevenue - prevRevenue) / prevRevenue * 100).toFixed(1) : (relevantRevenue > 0 ? 100 : 0);
     const revenueTrend = revenueTrendValue > 0 ? `+${revenueTrendValue}%` : `${revenueTrendValue}%`;
+
+    // Outstanding Revenue Trends
+    const relevantOutstandingRevenue = invoices
+      .filter(i => new Date(i.invoiceDate || i.createdAt) >= thresholdDate && i.status !== 'Paid' && i.status !== 'paid')
+      .reduce((acc, i) => acc + (i.totalAmount || 0), 0);
+
+    const prevOutstandingRevenue = invoices
+      .filter(i => {
+         const d = new Date(i.invoiceDate || i.createdAt);
+         return d >= prevThresholdDate && d < thresholdDate && i.status !== 'Paid' && i.status !== 'paid';
+      })
+      .reduce((acc, i) => acc + (i.totalAmount || 0), 0);
+
+    const outstandingTrendValue = prevOutstandingRevenue > 0 ? ((relevantOutstandingRevenue - prevOutstandingRevenue) / prevOutstandingRevenue * 100).toFixed(1) : (relevantOutstandingRevenue > 0 ? 100 : 0);
+    const outstandingTrend = outstandingTrendValue > 0 ? `+${outstandingTrendValue}%` : `${outstandingTrendValue}%`;
 
     // Orders trend (compare current period vs previous period)
     const currentPeriodOrders = await prisma.order.count({ where: { ...filter, createdAt: { gte: thresholdDate } } });
@@ -222,6 +262,8 @@ export const getDashboardStats = async (req, res, next) => {
       unpaidInvoices,
       totalRevenue,
       relevantRevenue,
+      outstandingRevenue: relevantOutstandingRevenue,
+      outstandingTrend,
       prevRevenue,
       revenueTrend,
       ordersTrend,

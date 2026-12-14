@@ -1,3 +1,4 @@
+import prisma from '../config/db.js';
 import * as supportRepository from '../repositories/support.repository.js';
 import AppError from '../utils/AppError.js';
 import { logAudit } from '../utils/audit.js';
@@ -52,10 +53,23 @@ export const createTicket = async (data, performerId, tenantId) => {
     existing = await supportRepository.findTicketById(ticketId, tenantId);
   }
 
+  let ticketMessages = data.messages ? JSON.parse(JSON.stringify(data.messages)) : [];
+  if (!Array.isArray(ticketMessages)) ticketMessages = [];
+  if (data.dispute_data || data.dispute_status || data.refund_amount || data.order_id) {
+    ticketMessages.push({
+      type: 'dispute_meta',
+      dispute_status: data.dispute_status || 'pending',
+      refund_amount: Number(data.refund_amount) || 0,
+      dispute_data: data.dispute_data || null,
+      order_id: data.order_id || data.dispute_data?.orderId || null,
+      timestamp: new Date().toISOString()
+    });
+  }
+
   const payload = {
     ticketId,
-    title: data.subject || data.title || data.issue || 'Support Request',
-    description: data.description || '',
+    title: String(data.subject || data.title || data.issue || 'Support Request').slice(0, 180),
+    description: String(data.description || data.subject || '').slice(0, 180),
     priority: data.priority || 'Medium',
     status: data.status || 'Open',
     category: data.category || 'General',
@@ -69,13 +83,34 @@ export const createTicket = async (data, performerId, tenantId) => {
     createdById: data.created_by ? Number(data.created_by) : (data.createdById ? Number(data.createdById) : null),
     createdByEmail: data.createdByEmail || null,
     createdByName: data.createdByName || null,
-    messages: await sanitizeAndUploadMessages(data.messages ? JSON.parse(JSON.stringify(data.messages)) : []),
+    messages: await sanitizeAndUploadMessages(ticketMessages),
     tenantId
   };
 
   const ticket = await supportRepository.createTicket(payload);
   await logAudit({ module: 'SUPPORT', action: 'CREATE', description: `Logged ticket ${ticket.ticketId}`, newValue: ticket, performedBy: performerId });
-  return { ...ticket, id: ticket.ticketId, ticketId: ticket.ticketId, db_id: ticket.id };
+  return mapTicketWithDispute(ticket);
+};
+
+const mapTicketWithDispute = (ticket) => {
+  if (!ticket) return null;
+  let parsed = ticket.messages;
+  if (typeof parsed === 'string') {
+    try { parsed = JSON.parse(parsed); } catch (_) { parsed = []; }
+  }
+  const meta = Array.isArray(parsed) ? parsed.find(m => m && m.type === 'dispute_meta') : null;
+  const cleanMessages = Array.isArray(parsed) ? parsed.filter(m => m && m.type !== 'dispute_meta') : [];
+  return {
+    ...ticket,
+    id: ticket.ticketId,
+    ticketId: ticket.ticketId,
+    db_id: ticket.id,
+    dispute_status: meta?.dispute_status || 'none',
+    refund_amount: meta?.refund_amount || 0,
+    dispute_data: meta?.dispute_data || null,
+    order_id: meta?.order_id || null,
+    messages: cleanMessages
+  };
 };
 
 export const getTickets = async (tenantId, user) => {
@@ -86,16 +121,19 @@ export const getTickets = async (tenantId, user) => {
   const effectiveTenantId = isHQStaff ? (tenantId && tenantId !== 1 ? tenantId : 1) : (userTenant || tenantId);
   const tickets = await supportRepository.findAllTickets(effectiveTenantId);
 
-  if (['customer', 'individual_client', 'personal'].some(r => normalizedRole.includes(r))) {
+  const isEndClient = !normalizedRole.includes('saas') && ['customer', 'individual_client', 'personal', 'business_client', 'client'].some(r => normalizedRole === r || normalizedRole.includes(r));
+  if (isEndClient) {
     const myUserId = user?.id;
     const myEmail = String(user?.email || '').toLowerCase().trim();
     const myClientId = user?.clientId;
     return tickets
-      .filter(t => (myUserId && t.createdById === myUserId) || (myEmail && t.createdByEmail?.toLowerCase().trim() === myEmail) || (myClientId && t.clientId === myClientId))
-      .map(t => ({ ...t, id: t.ticketId, ticketId: t.ticketId, db_id: t.id }));
+      .filter(t => (myUserId && t.createdById === myUserId) || 
+                   (myEmail && (t.createdByEmail?.toLowerCase().trim() === myEmail || t.customerEmail?.toLowerCase().trim() === myEmail)) || 
+                   (myClientId && t.clientId === myClientId))
+      .map(mapTicketWithDispute);
   }
 
-  return tickets.map(t => ({ ...t, id: t.ticketId, ticketId: t.ticketId, db_id: t.id }));
+  return tickets.map(mapTicketWithDispute);
 };
 
 export const getTicketById = async (id, tenantId, user) => {
@@ -108,30 +146,20 @@ export const getTicketById = async (id, tenantId, user) => {
   const ticket = await supportRepository.findTicketById(id, effectiveTenantId);
   if (!ticket) throw new AppError('Ticket not found', 404);
 
-  if (['customer', 'individual_client', 'personal'].some(r => normalizedRole.includes(r))) {
+  const isEndClient = !normalizedRole.includes('saas') && ['customer', 'individual_client', 'personal', 'business_client', 'client'].some(r => normalizedRole === r || normalizedRole.includes(r));
+  if (isEndClient) {
     const myUserId = user?.id;
     const myEmail = String(user?.email || '').toLowerCase().trim();
     const myClientId = user?.clientId;
     const isOwner = (myUserId && ticket.createdById === myUserId) ||
-      (myEmail && ticket.createdByEmail?.toLowerCase().trim() === myEmail) ||
+      (myEmail && (ticket.createdByEmail?.toLowerCase().trim() === myEmail || ticket.customerEmail?.toLowerCase().trim() === myEmail)) ||
       (myClientId && ticket.clientId === myClientId);
     if (!isOwner) {
       throw new AppError('Access denied to this ticket', 403);
     }
   }
 
-  let parsedMessages = ticket.messages;
-  if (typeof parsedMessages === 'string') {
-    try { parsedMessages = JSON.parse(parsedMessages); } catch (_) { parsedMessages = []; }
-  }
-
-  return {
-    ...ticket,
-    id: ticket.ticketId,
-    ticketId: ticket.ticketId,
-    db_id: ticket.id,
-    messages: parsedMessages
-  };
+  return mapTicketWithDispute(ticket);
 };
 
 export const updateTicket = async (id, data, tenantId, performerId) => {
@@ -143,6 +171,35 @@ export const updateTicket = async (id, data, tenantId, performerId) => {
   let parsedMessages = rawMessages;
   if (typeof rawMessages === 'string') {
     try { parsedMessages = JSON.parse(rawMessages); } catch (_) { parsedMessages = []; }
+  }
+  if (!Array.isArray(parsedMessages)) parsedMessages = [];
+
+  // Update or insert dispute_meta inside messages
+  let existingMeta = null;
+  if (Array.isArray(existing.messages)) {
+    existingMeta = existing.messages.find(m => m && m.type === 'dispute_meta');
+  } else if (typeof existing.messages === 'string') {
+    try {
+      const eParsed = JSON.parse(existing.messages);
+      if (Array.isArray(eParsed)) existingMeta = eParsed.find(m => m && m.type === 'dispute_meta');
+    } catch (_) {}
+  }
+
+  if (data.dispute_status !== undefined || data.refund_amount !== undefined || data.dispute_data !== undefined || data.order_id !== undefined || existingMeta) {
+    const metaIdx = parsedMessages.findIndex(m => m && m.type === 'dispute_meta');
+    const updatedMeta = {
+      type: 'dispute_meta',
+      dispute_status: data.dispute_status !== undefined ? data.dispute_status : (existingMeta?.dispute_status || 'none'),
+      refund_amount: data.refund_amount !== undefined ? Number(data.refund_amount) : (existingMeta?.refund_amount || 0),
+      dispute_data: data.dispute_data !== undefined ? data.dispute_data : (existingMeta?.dispute_data || null),
+      order_id: data.order_id !== undefined ? data.order_id : (existingMeta?.order_id || null),
+      updatedAt: new Date().toISOString()
+    };
+    if (metaIdx >= 0) {
+      parsedMessages[metaIdx] = updatedMeta;
+    } else {
+      parsedMessages.push(updatedMeta);
+    }
   }
 
   const payload = {
@@ -156,7 +213,7 @@ export const updateTicket = async (id, data, tenantId, performerId) => {
 
   const updated = await supportRepository.updateTicket(id, null, payload);
   await logAudit({ module: 'SUPPORT', action: 'UPDATE', description: `Updated ticket ${id}`, oldValue: existing, newValue: updated, performedBy: performerId });
-  return { ...updated, id: updated.ticketId, ticketId: updated.ticketId, db_id: updated.id };
+  return mapTicketWithDispute(updated);
 };
 
 export const deleteTicket = async (id, tenantId, performerId) => {
@@ -210,11 +267,11 @@ export const getEvents = async (tenantId, user) => {
   const roleName = typeof user?.role === 'object' ? (user?.role?.name || '') : String(user?.role || '');
   const normalizedRole = roleName.toLowerCase().replace(/\s+/g, '_');
   const userTenant = user?.tenantId ? Number(user.tenantId) : 1;
-  const isHQStaff = ['super_admin', 'superadmin', 'admin', 'concierge', 'operations', 'logistics', 'procurement', 'inventory', 'staff'].includes(normalizedRole) && userTenant === 1;
-  const effectiveTenantId = isHQStaff ? (tenantId && tenantId !== 1 ? tenantId : 1) : (userTenant || tenantId);
+  const effectiveTenantId = tenantId !== null && tenantId !== undefined ? tenantId : userTenant;
   const events = await supportRepository.findAllEvents(effectiveTenantId);
 
-  if (['customer', 'individual_client', 'personal'].some(r => normalizedRole.includes(r))) {
+  const isEndClient = !normalizedRole.includes('saas') && ['customer', 'individual_client', 'personal'].some(r => normalizedRole.includes(r));
+  if (isEndClient) {
     const myUserId = user?.id;
     const myEmail = String(user?.email || '').toLowerCase().trim();
     const myClientId = user?.clientId;
@@ -293,11 +350,11 @@ export const getGuestRequests = async (tenantId, user) => {
   const roleName = typeof user?.role === 'object' ? (user?.role?.name || '') : String(user?.role || '');
   const normalizedRole = roleName.toLowerCase().replace(/\s+/g, '_');
   const userTenant = user?.tenantId ? Number(user.tenantId) : 1;
-  const isHQStaff = ['super_admin', 'superadmin', 'admin', 'concierge', 'operations', 'logistics', 'procurement', 'inventory', 'staff'].includes(normalizedRole) && userTenant === 1;
-  const effectiveTenantId = isHQStaff ? null : tenantId;
+  const effectiveTenantId = tenantId !== null && tenantId !== undefined ? tenantId : userTenant;
   const reqs = await supportRepository.findAllGuestRequests(effectiveTenantId);
 
-  if (['customer', 'individual_client', 'personal'].some(r => normalizedRole.includes(r))) {
+  const isEndClient = !normalizedRole.includes('saas') && ['customer', 'individual_client', 'personal'].some(r => normalizedRole.includes(r));
+  if (isEndClient) {
     const myUserId = String(user?.id);
     return reqs
       .filter(r => String(r.created_by) === myUserId || String(r.userId) === myUserId || String(r.user_id) === myUserId || (r.tenantId && r.tenantId === user?.tenantId))
