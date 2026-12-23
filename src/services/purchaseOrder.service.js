@@ -226,6 +226,35 @@ export const deletePurchaseOrder = async (id, tenantId, performerId) => {
   return true;
 };
 
+const parseLinkedClientId = (val) => {
+  if (val == null || val === '') return null;
+  const n = parseInt(String(val).replace(/\D/g, ''), 10);
+  return Number.isFinite(n) && n > 0 ? n : null;
+};
+
+const resolveQuotationClientId = async (tx, po) => {
+  if (po.quotationId) {
+    const linkedQuo = await tx.quotation.findUnique({ where: { id: po.quotationId } });
+    if (linkedQuo?.metadata?.clientId) {
+      return parseLinkedClientId(linkedQuo.metadata.clientId);
+    }
+  }
+  if (po.purchaseRequestId) {
+    const linkedQuo = await tx.quotation.findFirst({
+      where: {
+        metadata: {
+          path: ['purchaseRequestId'],
+          equals: po.purchaseRequestId
+        }
+      }
+    });
+    if (linkedQuo?.metadata?.clientId) {
+      return parseLinkedClientId(linkedQuo.metadata.clientId);
+    }
+  }
+  return null;
+};
+
 export const receivePurchaseOrderGoods = async (id, body, tenantId, performerId) => {
   const { items, packingSlip, adminApproved } = body;
 
@@ -273,6 +302,8 @@ export const receivePurchaseOrderGoods = async (id, body, tenantId, performerId)
     });
 
     let isFullyReceived = true;
+    const linkedClientId = await resolveQuotationClientId(tx, po);
+
     for (const item of allItems) {
       const totalRecv = item.receivedQty + item.pendingReceiveQty;
       if (totalRecv < item.quantity) {
@@ -319,31 +350,7 @@ export const receivePurchaseOrderGoods = async (id, body, tenantId, performerId)
       }
 
       // Resolve linked client if this PO was sourced for a business client quotation
-      let linkedClientId = null;
-      const parseLinkedClientId = (val) => {
-        if (val == null || val === '') return null;
-        const n = parseInt(String(val).replace(/\D/g, ''), 10);
-        return Number.isFinite(n) && n > 0 ? n : null;
-      };
-      if (po.quotationId) {
-        const linkedQuo = await tx.quotation.findUnique({ where: { id: po.quotationId } });
-        if (linkedQuo?.metadata?.clientId) {
-          linkedClientId = parseLinkedClientId(linkedQuo.metadata.clientId);
-        }
-      }
-      if (!linkedClientId && po.purchaseRequestId) {
-        const linkedQuo = await tx.quotation.findFirst({
-          where: {
-            metadata: {
-              path: ['purchaseRequestId'],
-              equals: po.purchaseRequestId
-            }
-          }
-        });
-        if (linkedQuo?.metadata?.clientId) {
-          linkedClientId = parseLinkedClientId(linkedQuo.metadata.clientId);
-        }
-      }
+      const linkedClientId = await resolveQuotationClientId(tx, po);
 
       for (const rItem of (items || [])) {
         if (Number(rItem.receivedQty) > 0) {
@@ -470,6 +477,8 @@ export const approvePurchaseOrderReceipt = async (id, tenantId, performerId) => 
       });
     }
 
+    const linkedClientId = await resolveQuotationClientId(tx, po);
+
     for (const item of allItems) {
       const toApprove = item.pendingReceiveQty || 0;
       if (toApprove > 0) {
@@ -507,13 +516,18 @@ export const approvePurchaseOrderReceipt = async (id, tenantId, performerId) => 
               sku,
               name: item.itemName,
               price: itemPrice,
+              clientId: linkedClientId,
+              inventoryType: linkedClientId ? 'INTERNAL' : 'MARKETPLACE',
               status: 'active'
             }
           });
-        } else if (itemPrice > 0 && Number(invItem.price || 0) === 0) {
+        } else if ((itemPrice > 0 && Number(invItem.price || 0) === 0) || (!invItem.clientId && linkedClientId)) {
           invItem = await tx.item.update({
             where: { id: invItem.id },
-            data: { price: itemPrice }
+            data: {
+              ...(itemPrice > 0 && Number(invItem.price || 0) === 0 ? { price: itemPrice } : {}),
+              ...(!invItem.clientId && linkedClientId ? { clientId: linkedClientId } : {})
+            }
           });
         }
 
