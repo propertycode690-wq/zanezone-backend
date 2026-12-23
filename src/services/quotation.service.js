@@ -178,8 +178,11 @@ export const updateQuotationStatus = async (id, payloadOrStatus, tenantId, perfo
     if (payloadOrStatus.remarks !== undefined) {
       dataToUpdate.remarks = payloadOrStatus.remarks;
     }
+    if (payloadOrStatus.vendorId !== undefined) {
+      dataToUpdate.vendorId = payloadOrStatus.vendorId ? Number(payloadOrStatus.vendorId) : null;
+    }
 
-    const { status: _s, amount: _a, remarks: _r, ...incomingMeta } = payloadOrStatus;
+    const { status: _s, amount: _a, remarks: _r, vendorId: _v, ...incomingMeta } = payloadOrStatus;
     const existingMeta = typeof quotation.metadata === 'object' && quotation.metadata !== null ? quotation.metadata : {};
     dataToUpdate.metadata = {
       ...existingMeta,
