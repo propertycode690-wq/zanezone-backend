@@ -243,7 +243,7 @@ const resolveQuotationClientId = async (tx, po) => {
     const linkedQuo = await tx.quotation.findFirst({
       where: {
         metadata: {
-          path: ['purchaseRequestId'],
+          path: '$.purchaseRequestId',
           equals: po.purchaseRequestId
         }
       }
