@@ -423,7 +423,7 @@ export const receivePurchaseOrderGoods = async (id, body, tenantId, performerId)
     }
 
     return updatedPO;
-  });
+  }, { timeout: 30000, maxWait: 15000 });
 
   await logAudit({
     module: 'PURCHASE_ORDERS',
@@ -583,7 +583,7 @@ export const approvePurchaseOrderReceipt = async (id, tenantId, performerId) => 
     });
 
     return updatedPO;
-  });
+  }, { timeout: 30000, maxWait: 15000 });
 
   await logAudit({
     module: 'PURCHASE_ORDERS',
