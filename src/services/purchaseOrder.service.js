@@ -30,7 +30,8 @@ export const createPurchaseOrder = async (data, performerId, tenantId) => {
     if (quotation.status !== 'approved') {
       throw new AppError('Quotation must be approved to create a PO', 400);
     }
-    if (quotation.rfq.purchaseRequestId !== data.purchaseRequestId) {
+    const linkedPrId = quotation.rfq?.purchaseRequestId ?? quotation.metadata?.purchaseRequestId;
+    if (linkedPrId && Number(linkedPrId) !== Number(data.purchaseRequestId)) {
       throw new AppError('Quotation does not belong to this Purchase Request', 400);
     }
     if (quotation.vendorId !== data.vendorId) {
