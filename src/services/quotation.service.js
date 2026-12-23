@@ -195,7 +195,13 @@ export const updateQuotationStatus = async (id, payloadOrStatus, tenantId, perfo
   // When quote is accepted / approved, ensure an approved Purchase Request is created or updated dynamically
   const normalizedStatus = String(status).toLowerCase();
   if (normalizedStatus === 'approved' || normalizedStatus === 'accepted') {
-    await ensurePurchaseRequestForQuotation(updatedQuotation, performerId);
+    const autoPrId = await ensurePurchaseRequestForQuotation(updatedQuotation, performerId);
+    if (autoPrId) {
+      updatedQuotation.metadata = {
+        ...(typeof updatedQuotation.metadata === 'object' && updatedQuotation.metadata !== null ? updatedQuotation.metadata : {}),
+        purchaseRequestId: autoPrId
+      };
+    }
   }
 
   try {
