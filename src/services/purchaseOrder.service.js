@@ -320,10 +320,15 @@ export const receivePurchaseOrderGoods = async (id, body, tenantId, performerId)
 
       // Resolve linked client if this PO was sourced for a business client quotation
       let linkedClientId = null;
+      const parseLinkedClientId = (val) => {
+        if (val == null || val === '') return null;
+        const n = parseInt(String(val).replace(/\D/g, ''), 10);
+        return Number.isFinite(n) && n > 0 ? n : null;
+      };
       if (po.quotationId) {
         const linkedQuo = await tx.quotation.findUnique({ where: { id: po.quotationId } });
         if (linkedQuo?.metadata?.clientId) {
-          linkedClientId = Number(linkedQuo.metadata.clientId);
+          linkedClientId = parseLinkedClientId(linkedQuo.metadata.clientId);
         }
       }
       if (!linkedClientId && po.purchaseRequestId) {
@@ -336,7 +341,7 @@ export const receivePurchaseOrderGoods = async (id, body, tenantId, performerId)
           }
         });
         if (linkedQuo?.metadata?.clientId) {
-          linkedClientId = Number(linkedQuo.metadata.clientId);
+          linkedClientId = parseLinkedClientId(linkedQuo.metadata.clientId);
         }
       }
 
@@ -371,6 +376,7 @@ export const receivePurchaseOrderGoods = async (id, body, tenantId, performerId)
                 name: dbItem.itemName,
                 price: Number(dbItem.estimatedCost || 0),
                 clientId: linkedClientId,
+                inventoryType: linkedClientId ? 'INTERNAL' : 'MARKETPLACE',
                 status: 'active'
               }
             });
